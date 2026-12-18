@@ -78,7 +78,11 @@ fn call(id: i64, name: &str, arguments: Value) -> Value {
 async fn observe_returns_a_png_and_an_envelope_that_fences_act_and_annotate() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
-    let replies = exchange(&control, &[call(1, "desktop_observe", json!({}))]).await;
+    let replies = exchange(
+        &control,
+        &[call(1, "desktop_observe", json!({"format":"png"}))],
+    )
+    .await;
     let result = &replies[0]["result"];
     assert!(result.get("structuredContent").is_none());
     assert_eq!(result["content"][1]["mimeType"], "image/png");
@@ -313,6 +317,50 @@ async fn pipelined_stop_does_not_wait_for_a_long_action_or_unblock_queued_input(
 }
 
 #[tokio::test]
+async fn observe_defaults_to_jpeg_and_a_region_maps_back_to_the_capture() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(
+                2,
+                "desktop_observe",
+                json!({"region":{"x":0.5,"y":0.25,"width":0.5,"height":0.5},"quality":60}),
+            ),
+        ],
+    )
+    .await;
+    let image = |reply: &Value| {
+        let content = &reply["result"]["content"];
+        assert_eq!(content[1]["mimeType"], "image/jpeg");
+        let bytes = STANDARD
+            .decode(content[1]["data"].as_str().unwrap())
+            .unwrap();
+        let meta: Value = serde_json::from_str(content[0]["text"].as_str().unwrap()).unwrap();
+        (
+            image::load_from_memory(&bytes)
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            meta,
+        )
+    };
+    let (full, meta) = image(&replies[0]);
+    assert_eq!(full, (64, 48));
+    assert!(meta.get("region").is_none());
+    let (crop, meta) = image(&replies[1]);
+    assert_eq!(crop, (32, 24));
+    assert_eq!(
+        (meta["width"].as_u64(), meta["height"].as_u64()),
+        (Some(32), Some(24))
+    );
+    assert_eq!(meta["region"]["x"], 0.5);
+    assert_eq!(meta["region"]["width"], 0.5);
+}
+
+#[tokio::test]
 async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
     let io = Arc::new(Harness::default());
     let control = io.start().await;
@@ -322,6 +370,16 @@ async fn invalid_capture_constraints_never_default_to_an_unscoped_screenshot() {
             call(1, "desktop_observe", json!({"monitor":"secondary"})),
             call(2, "desktop_observe", json!({"max_size":[0,100]})),
             call(3, "desktop_observe", json!({"monitor_id":""})),
+            call(
+                4,
+                "desktop_observe",
+                json!({"region":{"x":0.9,"y":0,"width":0.5,"height":1}}),
+            ),
+            call(
+                5,
+                "desktop_observe",
+                json!({"full_resolution":true,"max_size":[10,10]}),
+            ),
         ],
     )
     .await;

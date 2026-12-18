@@ -24,6 +24,7 @@ use crate::control::{
     Action, ControlError, ControlHandle, Envelope, ResultMsg, SessionState, Update,
 };
 use crate::desktop::{CaptureRequest, DesktopBackend, DesktopError, NormPoint, Observation};
+use crate::mcp::{self, ScreenshotFormat, encode_screenshot, fit_within};
 use crate::models::{
     Brain, BrainEvent, BrainInput, Check, Ctx, Input, ModelBundle, ModelError, Motor, MotorEvent,
     MotorGoal, MotorStatus, OsPredicate, Target, Verdict, Verify,
@@ -132,6 +133,8 @@ struct Summary<'a> {
     server_p95_ms: Option<f64>,
     mean_error_px: Option<f64>,
     accuracy: Option<f64>,
+    /// Median payload size for metrics that record `bytes`, such as mcp_screenshot.
+    p50_bytes: Option<f64>,
     confirmed: usize,
     contradicted: usize,
     uncertain: usize,
@@ -192,6 +195,13 @@ fn summarize(samples: &[Sample]) -> Vec<Summary<'_>> {
                     .then(|| errors.iter().sum::<f64>() / errors.len() as f64),
                 accuracy: (metric == "grounding" && measured > 0)
                     .then(|| passed as f64 / measured as f64),
+                p50_bytes: percentiles(
+                    group
+                        .iter()
+                        .filter_map(|s| s.details["bytes"].as_f64())
+                        .collect(),
+                )
+                .0,
                 confirmed: verdict("confirmed"),
                 contradicted: verdict("contradicted"),
                 uncertain: verdict("uncertain"),
@@ -730,6 +740,66 @@ async fn capture(
     Ok(references)
 }
 
+/// Variants of the `desktop_observe` image: today's native PNG and the
+/// bounded JPEG that MCP now sends by default. Each profile is timed from the
+/// native frame through resize, encode and base64, the work an MCP client
+/// waits for on every look, and records the base64 size it receives.
+const MCP_SCREENSHOT_PROFILES: [(&str, ScreenshotFormat, bool); 4] = [
+    ("png_native", ScreenshotFormat::Png, false),
+    ("jpeg_native", ScreenshotFormat::Jpeg, false),
+    ("png_default_size", ScreenshotFormat::Png, true),
+    ("jpeg_default_size", ScreenshotFormat::Jpeg, true),
+];
+
+async fn measure_mcp_screenshot(samples: &mut Vec<Sample>, frame: &Observation) {
+    let native = Arc::clone(&frame.frame);
+    let observation_id = frame.observation_id;
+    let measured = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (profile, format, bounded) in MCP_SCREENSHOT_PROFILES {
+            for _ in 0..5 {
+                let start = Instant::now();
+                let image = if bounded {
+                    fit_within(
+                        (*native).clone(),
+                        Some((mcp::DEFAULT_MAX_EDGE, mcp::DEFAULT_MAX_EDGE)),
+                    )
+                } else {
+                    (*native).clone()
+                };
+                let encoded =
+                    encode_screenshot(&image, format, mcp::DEFAULT_JPEG_QUALITY).map(|bytes| {
+                        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
+                    });
+                out.push((profile, start.elapsed(), encoded, image.dimensions()));
+            }
+        }
+        out
+    })
+    .await;
+    let Ok(measured) = measured else {
+        samples.push(Sample::skipped("mcp_screenshot", "Encoder unavailable"));
+        return;
+    };
+    for (profile, elapsed, encoded, (width, height)) in measured {
+        let mut sample = match encoded {
+            Ok(data) => {
+                let mut sample = Sample::timed("mcp_screenshot", elapsed);
+                sample.details = json!({"bytes":data.len(),"width":width,"height":height});
+                sample
+            }
+            Err(err) => {
+                let mut sample = Sample::skipped("mcp_screenshot", &err.to_string());
+                sample.status = Status::Failed;
+                sample
+            }
+        };
+        sample.profile = profile.to_string();
+        sample.observation_id = Some(observation_id);
+        samples.push(sample);
+    }
+}
+
 /// A control handle opts into the local OS-GUI-20 script, which moves the
 /// pointer and changes the HUD. Offline measurements never apply input.
 pub async fn run_benchmarks(
@@ -799,6 +869,7 @@ pub async fn run_benchmarks_with(
             measure_grounder(&mut samples, &frames[0], name, motor, options.targets).await;
         }
     }
+    measure_mcp_screenshot(&mut samples, &frames[0]).await;
     samples.push(brain_ttft(&*models.brain).await);
     if let Some(control) = control {
         measure_gui(&mut samples, control).await;

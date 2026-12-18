@@ -2,7 +2,11 @@
 use std::collections::VecDeque;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+use image::{
+    ExtendedColorType, ImageEncoder, RgbaImage,
+    buffer::ConvertBuffer,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -212,9 +216,20 @@ fn tools() -> Value {
         "properties":{"ready":action,"semantic_action":{"type":"object","required":["intent","target","expected_effect"],
             "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}}});
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let unit = json!({"type":"number","minimum":0,"maximum":1});
+    let region = json!({"type":"object","required":["x","y","width","height"],"additionalProperties":false,
+        "description":"Part of the capture to return, in the same 0 to 1 coordinates as desktop_act.",
+        "properties":{"x":unit,"y":unit,"width":{"type":"number","exclusiveMinimum":0,"maximum":1},"height":{"type":"number","exclusiveMinimum":0,"maximum":1}}});
     json!([
-        {"name":"desktop_observe","description":"Capture a PNG and source display geometry without the HUD.","inputSchema":{
-            "type":"object","additionalProperties":false,"properties":{"monitor_id":{"type":"string","minLength":1},"max_size":{"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2}}}},
+        {"name":"desktop_observe","description":"Capture a screenshot and source display geometry without the HUD. By default the image is a JPEG whose long edge is at most 1568 px, which most vision models accept as is; pass format png for lossless pixels or full_resolution for native size. With region, the image shows only that part of the capture, and meta.region gives its place so a point (u, v) in the image maps to x = region.x + u * region.width, y = region.y + v * region.height for desktop_act.","inputSchema":{
+            "type":"object","additionalProperties":false,"properties":{
+                "monitor_id":{"type":"string","minLength":1},
+                "max_size":{"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2,"description":"Largest output (width, height) in pixels, keeping the aspect ratio. Defaults to 1568 x 1568."},
+                "full_resolution":{"type":"boolean","description":"Send the native resolution instead of the default size. Cannot be combined with max_size."},
+                "format":{"type":"string","enum":["jpeg","png"],"description":"Image encoding. Defaults to jpeg."},
+                "quality":{"type":"integer","minimum":1,"maximum":100,"description":"JPEG quality. Defaults to 80."},
+                "region":region
+            }}},
         {"name":"desktop_act","description":"Submit one action or semantic update (provide either action or update, not both). Pass the observed envelope to fence stale actions. Destructive actions require local confirmation.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"action":action,"update":update},"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop. An empty list clears the canvas.","inputSchema":{
@@ -245,26 +260,193 @@ fn params<T: DeserializeOwned>(value: Value) -> Result<T, Value> {
     serde_json::from_value(value).map_err(|err| error(-32602, err.to_string()))
 }
 
-fn capture_params(args: Value) -> Result<CaptureRequest, Value> {
-    // CaptureRequest permits missing fields. An unrecognized monitor selector
-    // must not silently widen the capture to the whole desktop.
-    if args.as_object().is_none_or(|fields| {
-        fields
-            .keys()
-            .any(|key| !matches!(key.as_str(), "monitor_id" | "max_size"))
-    }) {
-        return Err(error(-32602, "Expected monitor_id or max_size"));
+/// Long edge cap for MCP screenshots when the client sends no max_size.
+/// Claude's vision docs scale larger images down to about this long edge
+/// before reading them, so sending more mostly costs upload time and tokens.
+/// Clients that want more detail can ask for it with max_size.
+pub const DEFAULT_MAX_EDGE: u32 = 1568;
+/// JPEG quality for MCP screenshots when the client sends none.
+pub const DEFAULT_JPEG_QUALITY: u8 = 80;
+
+/// Encoding of the image block returned by `desktop_observe`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ScreenshotFormat {
+    #[default]
+    Jpeg,
+    Png,
+}
+
+impl ScreenshotFormat {
+    pub fn mime(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Png => "image/png",
+        }
     }
-    let request: CaptureRequest = params(args)?;
-    if request
+}
+
+/// Part of a capture in normalized 0 to 1 coordinates.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Region {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Region {
+    fn is_valid(&self) -> bool {
+        let finite = [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite());
+        // A small tolerance keeps x + width == 1.0 valid despite rounding.
+        finite
+            && self.x >= 0.
+            && self.y >= 0.
+            && self.width > 0.
+            && self.height > 0.
+            && self.x + self.width <= 1. + 1e-9
+            && self.y + self.height <= 1. + 1e-9
+    }
+
+    /// Pixel rectangle in a frame, at least one pixel in each direction.
+    fn pixels(&self, width: u32, height: u32) -> (u32, u32, u32, u32) {
+        let span = |start: f64, len: f64, total: u32| {
+            let total_f = f64::from(total);
+            let x0 = ((start * total_f).floor() as u32).min(total - 1);
+            let x1 = (((start + len) * total_f).ceil() as u32).clamp(x0 + 1, total);
+            (x0, x1 - x0)
+        };
+        let (x, w) = span(self.x, self.width, width);
+        let (y, h) = span(self.y, self.height, height);
+        (x, y, w, h)
+    }
+}
+
+/// What `desktop_observe` should capture and how to encode it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObserveOptions {
+    pub capture: CaptureRequest,
+    pub format: ScreenshotFormat,
+    pub quality: u8,
+    pub region: Option<Region>,
+    /// True when the size cap is the default rather than the client's own.
+    pub scale_here: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ObserveArgs {
+    monitor_id: Option<String>,
+    max_size: Option<(u32, u32)>,
+    #[serde(default)]
+    full_resolution: bool,
+    #[serde(default)]
+    format: ScreenshotFormat,
+    quality: Option<u8>,
+    region: Option<Region>,
+}
+
+fn capture_params(args: Value) -> Result<ObserveOptions, Value> {
+    // An unrecognized monitor selector must not silently widen the capture to
+    // the whole desktop, so unknown keys are refused rather than ignored.
+    if args.as_object().is_none_or(|fields| {
+        fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "monitor_id" | "max_size" | "full_resolution" | "format" | "quality" | "region"
+            )
+        })
+    }) {
+        return Err(error(
+            -32602,
+            "Expected monitor_id, max_size, full_resolution, format, quality or region",
+        ));
+    }
+    let args: ObserveArgs = params(args)?;
+    if args
         .monitor_id
         .as_ref()
         .is_some_and(|id| id.trim().is_empty())
-        || matches!(request.max_size, Some((0, _) | (_, 0)))
+        || matches!(args.max_size, Some((0, _) | (_, 0)))
     {
         return Err(error(-32602, "Invalid capture region or size"));
     }
-    Ok(request)
+    if args.full_resolution && args.max_size.is_some() {
+        return Err(error(-32602, "Use either full_resolution or max_size"));
+    }
+    if args.quality.is_some_and(|q| !(1..=100).contains(&q)) {
+        return Err(error(-32602, "quality must be between 1 and 100"));
+    }
+    if args.quality.is_some() && args.format == ScreenshotFormat::Png {
+        return Err(error(-32602, "quality applies only to jpeg"));
+    }
+    if args.region.is_some_and(|r| !r.is_valid()) {
+        return Err(error(-32602, "Invalid capture region or size"));
+    }
+    let max_size = match (args.full_resolution, args.max_size) {
+        (true, _) => None,
+        (false, Some(size)) => Some(size),
+        (false, None) => Some((DEFAULT_MAX_EDGE, DEFAULT_MAX_EDGE)),
+    };
+    Ok(ObserveOptions {
+        capture: CaptureRequest {
+            monitor_id: args.monitor_id,
+            max_size,
+        },
+        format: args.format,
+        quality: args.quality.unwrap_or(DEFAULT_JPEG_QUALITY),
+        region: args.region,
+        scale_here: !args.full_resolution && args.max_size.is_none(),
+    })
+}
+
+/// Downscale to fit inside `max_size`, keeping the aspect ratio. Frames that
+/// already fit are returned unchanged.
+pub fn fit_within(frame: RgbaImage, max_size: Option<(u32, u32)>) -> RgbaImage {
+    let Some((w, h)) = max_size else {
+        return frame;
+    };
+    if frame.width() <= w && frame.height() <= h {
+        return frame;
+    }
+    let scale =
+        (f64::from(w) / f64::from(frame.width())).min(f64::from(h) / f64::from(frame.height()));
+    let scaled = |n| (f64::from(n) * scale).round().max(1.0) as u32;
+    // Area averaging suits downscaling text and measured 2x to 5x faster than
+    // the Triangle filter for 1080p to 4K frames scaled to 1568 px.
+    image::imageops::thumbnail(&frame, scaled(frame.width()), scaled(frame.height()))
+}
+
+/// Encode a screenshot the way `desktop_observe` sends it, before base64.
+pub fn encode_screenshot(
+    frame: &RgbaImage,
+    format: ScreenshotFormat,
+    quality: u8,
+) -> Result<Vec<u8>, image::ImageError> {
+    let (width, height) = frame.dimensions();
+    let mut bytes = Vec::new();
+    match format {
+        ScreenshotFormat::Png => PngEncoder::new(&mut bytes).write_image(
+            frame,
+            width,
+            height,
+            ExtendedColorType::Rgba8,
+        )?,
+        ScreenshotFormat::Jpeg => {
+            // JPEG has no alpha channel; desktop captures are opaque anyway.
+            let rgb: image::RgbImage = frame.convert();
+            JpegEncoder::new_with_quality(&mut bytes, quality).write_image(
+                &rgb,
+                width,
+                height,
+                ExtendedColorType::Rgb8,
+            )?
+        }
+    }
+    Ok(bytes)
 }
 
 fn blocked(state: SessionState) -> Value {
@@ -335,9 +517,17 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
     }
     let (header, update) = match name {
         "desktop_observe" => {
-            let capture = capture_params(args)?;
+            let options = capture_params(args)?;
+            let mut capture = options.capture.clone();
+            // Default-sized and cropped screenshots are scaled here with the
+            // faster area-average filter. A region is cropped from the native
+            // frame first so it keeps detail. An explicit max_size without a
+            // region keeps the backend's own scaling, as before.
+            if options.region.is_some() || options.scale_here {
+                capture.max_size = None;
+            }
             let observation = control.observe(capture).await.map_err(control_error)?;
-            return screenshot(envelope(&status), observation).await;
+            return screenshot(envelope(&status), observation, options).await;
         }
         "desktop_act" => {
             let act: Act = params(args)?;
@@ -406,21 +596,34 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
     Ok(tool_result(data, false))
 }
 
-async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Value, Value> {
-    let frame = observation.frame;
-    let (width, height) = frame.dimensions();
-    let data = tokio::task::spawn_blocking(move || {
-        let mut png = Vec::new();
-        PngEncoder::new(&mut png).write_image(&frame, width, height, ExtendedColorType::Rgba8)?;
-        Ok::<_, image::ImageError>(STANDARD.encode(png))
+async fn screenshot(
+    mut header: Envelope,
+    observation: Observation,
+    options: ObserveOptions,
+) -> Result<Value, Value> {
+    let frame = observation.frame.clone();
+    let encoded = tokio::task::spawn_blocking(move || {
+        let frame = match options.region {
+            Some(region) => {
+                let (x, y, w, h) = region.pixels(frame.width(), frame.height());
+                let crop = image::imageops::crop_imm(&*frame, x, y, w, h).to_image();
+                fit_within(crop, options.capture.max_size)
+            }
+            None if options.scale_here => fit_within((*frame).clone(), options.capture.max_size),
+            None => (*frame).clone(),
+        };
+        let (width, height) = frame.dimensions();
+        let bytes = encode_screenshot(&frame, options.format, options.quality)?;
+        Ok::<_, image::ImageError>((STANDARD.encode(bytes), width, height))
     })
     .await
     .map_err(|_| error(-32603, "Image encoder unavailable"))?
     .map_err(|err| error(-32603, err.to_string()))?;
+    let (data, width, height) = encoded;
     header.observation_id = Some(observation.observation_id);
     // Omit structuredContent on image-bearing responses: clients such as Codex
     // CLI serialize structuredContent alone and drop the sibling image block.
-    let meta = json!({
+    let mut meta = json!({
         "observation_id": observation.observation_id,
         "envelope": header,
         "bounds": observation.bounds,
@@ -430,10 +633,13 @@ async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Va
         "width": width,
         "height": height,
     });
+    if let Some(region) = options.region {
+        meta["region"] = json!(region);
+    }
     Ok(json!({
         "content": [
             {"type": "text", "text": meta.to_string()},
-            {"type": "image", "mimeType": "image/png", "data": data},
+            {"type": "image", "mimeType": options.format.mime(), "data": data},
         ],
         "isError": false,
     }))
@@ -499,9 +705,106 @@ mod tests {
 
     #[test]
     fn capture_arguments_preserve_monitor_and_resolution() {
-        let capture = capture_params(json!({"monitor_id":"right", "max_size":[640, 360]})).unwrap();
-        assert_eq!(capture.monitor_id.as_deref(), Some("right"));
-        assert_eq!(capture.max_size, Some((640, 360)));
+        let options = capture_params(json!({"monitor_id":"right", "max_size":[640, 360]})).unwrap();
+        assert_eq!(options.capture.monitor_id.as_deref(), Some("right"));
+        assert_eq!(options.capture.max_size, Some((640, 360)));
+    }
+
+    #[test]
+    fn observe_defaults_to_a_bounded_jpeg_and_allows_native_png() {
+        let options = capture_params(json!({})).unwrap();
+        assert_eq!(
+            options.capture.max_size,
+            Some((DEFAULT_MAX_EDGE, DEFAULT_MAX_EDGE))
+        );
+        assert_eq!(options.format, ScreenshotFormat::Jpeg);
+        assert_eq!(options.quality, DEFAULT_JPEG_QUALITY);
+        assert!(options.scale_here);
+        assert!(
+            !capture_params(json!({"max_size":[640, 360]}))
+                .unwrap()
+                .scale_here
+        );
+        let native = capture_params(json!({"full_resolution":true, "format":"png"})).unwrap();
+        assert_eq!(native.capture.max_size, None);
+        assert!(!native.scale_here);
+        assert_eq!(native.format, ScreenshotFormat::Png);
+    }
+
+    #[test]
+    fn observe_rejects_conflicting_or_out_of_range_options() {
+        for args in [
+            json!({"full_resolution":true, "max_size":[640, 360]}),
+            json!({"quality":0}),
+            json!({"quality":101}),
+            json!({"format":"png", "quality":50}),
+            json!({"format":"webp"}),
+            json!({"region":{"x":0.5, "y":0, "width":0.6, "height":1}}),
+            json!({"region":{"x":0, "y":0, "width":0, "height":1}}),
+            json!({"region":{"x":-0.1, "y":0, "width":0.5, "height":0.5}}),
+            json!({"region":{"x":0, "y":0, "width":0.5}}),
+        ] {
+            assert!(capture_params(args.clone()).is_err(), "accepted {args}");
+        }
+    }
+
+    #[test]
+    fn region_pixels_cover_at_least_one_pixel_and_stay_inside_the_frame() {
+        let full = Region {
+            x: 0.,
+            y: 0.,
+            width: 1.,
+            height: 1.,
+        };
+        assert_eq!(full.pixels(64, 48), (0, 0, 64, 48));
+        let right_half = Region {
+            x: 0.5,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        assert_eq!(right_half.pixels(64, 48), (32, 12, 32, 24));
+        let sliver = Region {
+            x: 0.999,
+            y: 0.999,
+            width: 0.0001,
+            height: 0.0001,
+        };
+        let (x, y, w, h) = sliver.pixels(64, 48);
+        assert!(x + w <= 64 && y + h <= 48 && w >= 1 && h >= 1);
+    }
+
+    #[test]
+    fn jpeg_is_much_smaller_than_png_for_a_noisy_frame() {
+        // Pseudo-random pixels stand in for a busy screen of text.
+        let frame = RgbaImage::from_fn(320, 200, |x, y| {
+            let v = (x.wrapping_mul(73) ^ y.wrapping_mul(151)).wrapping_mul(2654435761) >> 24;
+            image::Rgba([v as u8, (v >> 1) as u8, (v >> 2) as u8, 255])
+        });
+        let png = encode_screenshot(&frame, ScreenshotFormat::Png, DEFAULT_JPEG_QUALITY).unwrap();
+        let jpeg = encode_screenshot(&frame, ScreenshotFormat::Jpeg, DEFAULT_JPEG_QUALITY).unwrap();
+        assert!(
+            jpeg.len() < png.len(),
+            "jpeg {} png {}",
+            jpeg.len(),
+            png.len()
+        );
+        assert_eq!(
+            image::load_from_memory(&jpeg)
+                .unwrap()
+                .to_rgba8()
+                .dimensions(),
+            (320, 200)
+        );
+    }
+
+    #[test]
+    fn fit_within_keeps_aspect_ratio_and_never_upscales() {
+        let frame = RgbaImage::new(3840, 2160);
+        let fitted = fit_within(frame, Some((DEFAULT_MAX_EDGE, DEFAULT_MAX_EDGE)));
+        assert_eq!(fitted.dimensions(), (1568, 882));
+        let small = fit_within(RgbaImage::new(64, 48), Some((1568, 1568)));
+        assert_eq!(small.dimensions(), (64, 48));
     }
 
     #[test]
